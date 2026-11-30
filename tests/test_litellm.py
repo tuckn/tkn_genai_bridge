@@ -72,6 +72,32 @@ def test_real_sdk_called_and_missing_server_metadata_stays_unknown(local, reques
     )
 
 
+def test_ollama_unreadable_instruction_is_local_io_and_nothing_is_submitted(request_object, monkeypatch):
+    class Unreadable:
+        def joinpath(self, name):
+            return self
+
+        def read_text(self, encoding):
+            raise PermissionError(13, "private package path")
+
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json=reply(True))
+
+    # The resources are found, but the instruction file cannot be read.
+    monkeypatch.setattr("tkn_genai_bridge.providers.cli.files", lambda package: Unreadable())
+    with pytest.raises(ProviderError) as exc:
+        Runtime(profile(True), backend=LiteLLMBackend(transport=httpx.MockTransport(handle))).generate(
+            request_object
+        )
+    assert exc.value.code == "local_io" and not exc.value.submission_unknown
+    assert "no generation was submitted" in str(exc.value) and "private package" not in str(exc.value)
+    assert exc.value.record.error_code == "local_io"
+    assert calls == []
+
+
 @pytest.mark.parametrize("local", [True, False])
 @pytest.mark.parametrize("error,code", [(httpx.ReadTimeout, "timeout"), (httpx.ConnectError, "transport")])
 def test_transport_failure_is_safe_and_not_retried(local, error, code, request_object, monkeypatch, capsys):

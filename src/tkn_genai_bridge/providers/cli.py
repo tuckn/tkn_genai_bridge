@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import platform
 import re
@@ -13,6 +14,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -25,8 +28,8 @@ from ..validation import parse_object
 from .base import ProviderResponse, model_name, number, preserve_metadata
 
 # Each invocation works in its own private folder. The creating process ID in the
-# name lets a later run remove a folder that a forced termination left behind,
-# because termination skips the TemporaryDirectory cleanup.
+# name lets a later run remove a folder that this process could not remove: a forced
+# termination skips the cleanup, and another process may still use the folder.
 _FOLDER_PREFIX = "tkn-genai-bridge-pid"
 _FOLDER_NAME = re.compile(r"tkn-genai-bridge-pid([1-9][0-9]{0,9})-[a-z0-9_]+")
 # The process that last checked; a forked child has its own ID and checks again.
@@ -91,6 +94,52 @@ def _remove_abandoned_folders() -> None:
         reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         if stat.S_ISDIR(info.st_mode) and not reparse and not _process_exists(pid):
             shutil.rmtree(entry.path, ignore_errors=True)
+
+
+@contextmanager
+def _before_start() -> Iterator[None]:
+    """Report a local I/O failure of the preparation; no generation has been requested yet."""
+    try:
+        yield
+    except OSError:
+        raise ProviderError(
+            "local I/O failed before the generation request; no generation was submitted; check "
+            "the executable path, temporary directory permissions and free space",
+            code="local_io",
+        ) from None
+
+
+def _write_input(path: Path, data: bytes) -> None:
+    with _before_start():
+        path.write_bytes(data)
+
+
+@contextmanager
+def _private_folder() -> Iterator[Path]:
+    """Yield this invocation's private folder; removing it never changes the invocation's outcome."""
+    with _before_start():
+        holder = tempfile.TemporaryDirectory(prefix=f"{_FOLDER_PREFIX}{os.getpid()}-")
+    try:
+        yield Path(holder.name)
+    finally:
+        # The provider has already answered or failed here. Windows refuses to delete a
+        # folder that another process still uses, such as a child the provider CLI left
+        # behind or a scanner reading an image. Raising would replace the answer, or the
+        # provider's own error, with a local failure and make the caller pay for a second
+        # call. RecursionError: Python before 3.11.8 recurses without end in that case
+        # (gh-79325).
+        try:
+            holder.cleanup()
+        except (OSError, RecursionError) as exc:
+            try:
+                logging.getLogger(__name__).warning(
+                    "cannot remove private temporary folder %s (%s); the result is preserved, and a "
+                    "later run removes the folder after this process has ended",
+                    Path(holder.name).name,
+                    type(exc).__name__,
+                )
+            except Exception:  # A log handler that fails must not replace the outcome either.
+                pass
 
 
 def _child_environment(provider: str | None) -> dict[str, str] | None:
@@ -209,9 +258,13 @@ def resolve_executable(profile: Profile) -> str:
 
 
 def schema_prompt(request: GenerationRequest) -> str:
-    instruction = (
-        files("tkn_genai_bridge.resources").joinpath("json_instruction.txt").read_text(encoding="utf-8")
-    )
+    # Copilot and Ollama build their prompt with this before they request the generation.
+    with _before_start():
+        instruction = (
+            files("tkn_genai_bridge.resources")
+            .joinpath("json_instruction.txt")
+            .read_text(encoding="utf-8")
+        )
     return (
         request.prompt.rstrip()
         + "\n\n"
@@ -564,17 +617,17 @@ def _copilot_image_response(stdout: str) -> ProviderResponse:
 class CliBackend:
     def generate(self, profile: Profile, request: GenerationRequest) -> ProviderResponse:
         validate_image_provider(profile.provider, request.images)
-        executable = resolve_executable(profile)
+        with _before_start():
+            executable = resolve_executable(profile)
         _remove_abandoned_folders()
-        with tempfile.TemporaryDirectory(prefix=f"{_FOLDER_PREFIX}{os.getpid()}-") as folder:
-            cwd = Path(folder)
+        with _private_folder() as cwd:
             command = [executable]
             prompt = request.prompt
             image_paths: list[Path] = []
             if profile.provider == "codex":
                 schema_path, output_path = cwd / "schema.json", cwd / "output.json"
-                schema_path.write_text(
-                    json.dumps(request.output_schema, ensure_ascii=False), encoding="utf-8"
+                _write_input(
+                    schema_path, json.dumps(request.output_schema, ensure_ascii=False).encode("utf-8")
                 )
                 command += [
                     "exec",
@@ -595,7 +648,7 @@ class CliBackend:
                     command += ["-c", f"model_reasoning_effort={json.dumps(profile.reasoning_effort)}"]
                 for index, image in enumerate(request.images, start=1):
                     image_path = cwd / f"image-{index:04d}{IMAGE_SUFFIXES[image.media_type]}"
-                    image_path.write_bytes(image.data)
+                    _write_input(image_path, image.data)
                     command += ["--image", str(image_path)]
             elif profile.provider == "claude-code":
                 # Claude's CLI validator rejects the Draft 2020-12 declaration.
@@ -647,8 +700,8 @@ class CliBackend:
                     )
             elif profile.provider == "antigravity":
                 schema_path = cwd / "schema.json"
-                schema_path.write_text(
-                    json.dumps(request.output_schema, ensure_ascii=False), encoding="utf-8"
+                _write_input(
+                    schema_path, json.dumps(request.output_schema, ensure_ascii=False).encode("utf-8")
                 )
                 command += [
                     "--input-format",
@@ -670,7 +723,7 @@ class CliBackend:
                     command += ["--add-dir", str(cwd)]
                     for index, image in enumerate(request.images, start=1):
                         path = cwd / f"image-{index:04d}{IMAGE_SUFFIXES[image.media_type]}"
-                        path.write_bytes(image.data)
+                        _write_input(path, image.data)
                         image_paths.append(path)
                     prompt = (
                         "Open every image below with view_file using its exact AbsolutePath before "
@@ -704,7 +757,7 @@ class CliBackend:
                     command += ["--output-format", "json"]
                 for index, image in enumerate(request.images, start=1):
                     path = cwd / f"image-{index:04d}{IMAGE_SUFFIXES[image.media_type]}"
-                    path.write_bytes(image.data)
+                    _write_input(path, image.data)
                     command += ["--attachment", str(path)]
             if profile.model:
                 command += ["--model", profile.model]

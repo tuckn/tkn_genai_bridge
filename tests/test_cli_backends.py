@@ -1,8 +1,10 @@
 import json
+import logging
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -422,3 +424,255 @@ def test_process_exists_reports_running_and_ended_processes():
     assert not cli._process_exists(child.pid)
     # Values that cannot be checked count as running, so nothing is deleted for them.
     assert cli._process_exists(0) and cli._process_exists(2**40)
+
+
+def fail_folder_removal(monkeypatch, error=PermissionError):
+    """Make the removal of a private folder fail, as Windows does while another process uses it.
+
+    RecursionError is what Python before 3.11.8 raises there instead of PermissionError.
+    """
+
+    def cleanup(self):
+        self._finalizer.detach()  # The real cleanup also detaches before it deletes.
+        raise error(13, "synthetic: used by another process", self.name)
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup)
+
+
+@pytest.fixture
+def broken_log():
+    """Make every warning of the adapter fail, as a log file that cannot be opened does.
+
+    Yields the records that reached the failing handler.
+    """
+    seen = []
+
+    class Broken(logging.Handler):
+        def emit(self, record):
+            seen.append(record)
+            raise PermissionError(13, "synthetic: log file", "private log path")
+
+    logger = logging.getLogger("tkn_genai_bridge.providers.cli")
+    handler, level = Broken(), logger.level
+    logger.addHandler(handler)
+    # Tests of the helper CLI may leave the parent logger at ERROR; warnings must reach the handler.
+    logger.setLevel(logging.WARNING)
+    yield seen
+    logger.removeHandler(handler)
+    logger.setLevel(level)
+
+
+def answer(provider, command):
+    """Return the standard output of a successful synthetic provider run."""
+    if provider == "codex":
+        Path(command[command.index("--output-last-message") + 1]).write_text(
+            '{"summary":"ok"}', encoding="utf-8"
+        )
+        return '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}\n'
+    return json.dumps(
+        {
+            "structured_output": {"summary": "ok"},
+            "is_error": False,
+            "usage": {"input_tokens": 10, "output_tokens": 2},
+        }
+    )
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude-code"])
+@pytest.mark.parametrize("removal_error", [PermissionError, RecursionError])
+def test_failed_folder_removal_keeps_answer_and_success_record(
+    provider, removal_error, request_object, monkeypatch, caplog
+):
+    folders, records = [], []
+
+    def run(command, prompt, cwd, timeout, **kwargs):
+        folders.append(cwd)
+        return answer(provider, command)
+
+    monkeypatch.setattr(cli, "run_process", run)
+    # Tests of the helper CLI stop this logger from reaching the root logger that caplog reads.
+    monkeypatch.setattr(logging.getLogger("tkn_genai_bridge"), "propagate", True)
+    runtime = Runtime(
+        Profile(provider=provider, cli=CliSettings(executable=sys.executable)), observer=records.append
+    )
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING, logger="tkn_genai_bridge"):
+        fail_folder_removal(patch, removal_error)
+        result = runtime.generate(request_object)
+    assert result.data == {"summary": "ok"}
+    assert result.record.status == "succeeded" and result.record.error_code is None
+    assert result.record.usage.input_tokens == 10
+    assert records == [result.record]
+    left = folders[0]
+    assert left.is_dir()
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1 and left.name in warnings[0] and removal_error.__name__ in warnings[0]
+    assert str(left.parent) not in warnings[0] and "synthetic" not in warnings[0]
+    # A later call of the same process works in another folder and leaves this one alone.
+    monkeypatch.setattr(cli, "_abandoned_folders_checked_by", None)
+    assert runtime.generate(request_object).record.status == "succeeded"
+    assert folders[1] != left and not folders[1].exists() and left.is_dir()
+    # After this process has ended, the first call of another process removes the folder.
+    monkeypatch.setattr(cli, "_process_exists", lambda pid: False)
+    monkeypatch.setattr(cli, "_abandoned_folders_checked_by", None)
+    runtime.generate(request_object)
+    assert not left.exists()
+
+
+def test_failed_folder_removal_and_failed_warning_keep_answer(
+    request_object, monkeypatch, broken_log
+):
+    monkeypatch.setattr(cli, "run_process", lambda command, *args, **kwargs: answer("claude-code", command))
+    fail_folder_removal(monkeypatch)
+    profile = Profile(provider="claude-code", cli=CliSettings(executable=sys.executable))
+    result = Runtime(profile).generate(request_object)
+    assert result.data == {"summary": "ok"} and result.record.status == "succeeded"
+    assert len(broken_log) == 1
+
+
+@pytest.mark.parametrize("log_fails", [False, True])
+def test_failed_folder_removal_keeps_provider_error(log_fails, request_object, monkeypatch, request):
+    stdout = '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}\n'
+
+    class Process:
+        returncode = 1
+
+        def communicate(self, prompt, timeout):
+            return stdout, "synthetic stderr"
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda command, **kwargs: Process())
+    fail_folder_removal(monkeypatch)
+    seen = request.getfixturevalue("broken_log") if log_fails else None
+    records = []
+    runtime = Runtime(Profile(cli=CliSettings(executable=sys.executable)), observer=records.append)
+    with pytest.raises(ProviderError) as exc:
+        runtime.generate(request_object)
+    error = exc.value
+    assert error.code == "process_exit" and error.submission_unknown
+    assert error.process_diagnostics.exit_code == 1
+    assert error.process_diagnostics.stderr == "synthetic stderr"
+    # A failed process may have stopped early, so its counts are a known subtotal.
+    assert error.metadata.usage.known_subtotal.input_tokens == 10
+    assert error.record.status == "failed" and error.record.error_code == "process_exit"
+    assert error.record.usage.known_subtotal.input_tokens == 10
+    assert records == [error.record]
+    assert seen is None or len(seen) == 1
+
+
+def test_failed_folder_removal_keeps_output_error(request_object, monkeypatch):
+    # The provider ran, but Codex wrote no output file; that failure is the one to report.
+    monkeypatch.setattr(
+        cli,
+        "run_process",
+        lambda *args, **kwargs: '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}\n',
+    )
+    fail_folder_removal(monkeypatch)
+    with pytest.raises(ProviderError) as exc:
+        Runtime(Profile(cli=CliSettings(executable=sys.executable))).generate(request_object)
+    assert exc.value.code == "missing_output"
+    assert exc.value.record.error_code == "missing_output"
+    assert exc.value.record.usage.input_tokens == 10
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to delete a folder in use")
+def test_folder_used_by_another_process_keeps_answer(request_object, tmp_path, monkeypatch):
+    folders, children = [], []
+    ready = tmp_path / "child-ready"
+
+    def run(command, prompt, cwd, timeout, **kwargs):
+        folders.append(cwd)
+        # Like a child that the provider CLI left behind: the folder stays its working folder.
+        script = "import pathlib, sys; pathlib.Path(sys.argv[1]).touch(); sys.stdin.read()"
+        child = subprocess.Popen(
+            [sys.executable, "-c", script, str(ready)], cwd=cwd, stdin=subprocess.PIPE, text=True
+        )
+        children.append(child)
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            assert child.poll() is None and time.monotonic() < deadline, "the child did not start"
+            time.sleep(0.05)
+        return answer("claude-code", command)
+
+    monkeypatch.setattr(cli, "run_process", run)
+    runtime = Runtime(Profile(provider="claude-code", cli=CliSettings(executable=sys.executable)))
+    try:
+        result = runtime.generate(request_object)
+        assert result.data == {"summary": "ok"} and result.record.status == "succeeded"
+        assert folders[0].is_dir()
+    finally:
+        for child in children:
+            try:
+                child.communicate("", timeout=30)  # Closing its input ends the child.
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate(timeout=30)
+    monkeypatch.setattr(cli, "_process_exists", lambda pid: False)
+    monkeypatch.setattr(cli, "_abandoned_folders_checked_by", None)
+    cli._remove_abandoned_folders()
+    assert not folders[0].exists()
+
+
+class UnreadableResources:
+    """Bundled resources that can be located but not read."""
+
+    def joinpath(self, name):
+        return self
+
+    def read_text(self, encoding):
+        raise PermissionError(13, "private package path")
+
+
+@pytest.mark.parametrize(
+    ("provider", "stage"),
+    [
+        ("github-copilot", "executable"),
+        ("github-copilot", "folder"),
+        ("github-copilot", "instruction"),
+        ("github-copilot", "image"),
+        ("codex", "image"),
+        ("antigravity", "image"),
+        ("codex", "schema"),
+        ("antigravity", "schema"),
+    ],
+)
+def test_io_failure_before_start_is_local_io_and_nothing_is_submitted(
+    provider, stage, request_object, monkeypatch
+):
+    def fail(*args, **kwargs):
+        raise PermissionError(13, "private directory path")
+
+    write_bytes = Path.write_bytes
+
+    def write(path, data):
+        # Fail only the file of this stage, so that each write is checked on its own.
+        if path.name.startswith(stage):
+            fail()
+        return write_bytes(path, data)
+
+    if stage == "executable":
+        monkeypatch.setattr(cli, "resolve_executable", fail)
+    elif stage == "folder":
+        monkeypatch.setattr(tempfile, "mkdtemp", fail)
+    elif stage == "instruction":
+        monkeypatch.setattr(cli, "files", lambda package: UnreadableResources())
+    else:
+        monkeypatch.setattr(Path, "write_bytes", write)
+    monkeypatch.setattr(cli, "run_process", lambda *args, **kwargs: pytest.fail("must not run"))
+    request = request_object.model_copy(
+        update={"images": [ImageInput(data=b"\xff\xd8\xffsynthetic", media_type="image/jpeg")]}
+    )
+    records = []
+    runtime = Runtime(
+        Profile(provider=provider, cli=CliSettings(executable=sys.executable)),
+        observer=records.append,
+    )
+    with pytest.raises(ProviderError) as exc:
+        runtime.generate(request)
+    error = exc.value
+    assert error.code == "local_io"
+    # The caller can try again without a second charge: the provider never started.
+    assert not error.submission_unknown and "no generation was submitted" in str(error)
+    assert not error.retryable and error.process_diagnostics is None
+    assert "private" not in str(error)
+    assert error.record.status == "failed" and error.record.error_code == "local_io"
+    assert records == [error.record]
+    assert not list(Path(tempfile.gettempdir()).glob("tkn-genai-bridge-pid*"))

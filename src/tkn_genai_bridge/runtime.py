@@ -161,8 +161,15 @@ class Runtime:
         except GenAIError as exc:
             error = exc
         except OSError:
+            # CliBackend reports its own I/O failures before the provider starts as local_io
+            # with submission_unknown=False. An OSError that reaches this point comes from
+            # somewhere that does not say whether the request was sent, such as a caller-owned
+            # backend.
             error = ProviderError(
-                "provider local I/O failed; check temporary directory permissions", code="local_io"
+                "provider local I/O failed; submission and billing may be unknown; "
+                "check temporary directory permissions",
+                code="local_io",
+                submission_unknown=True,
             )
         metadata = response if response is not None else error.metadata if error else None
         usage = metadata.usage if metadata else Usage()

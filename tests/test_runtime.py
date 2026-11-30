@@ -145,5 +145,7 @@ def test_temporary_io_failure_is_normalized(request_object):
     with pytest.raises(ProviderError) as exc:
         Runtime(Profile(), backend=backend).generate(request_object)
     assert exc.value.code == "local_io"
+    # A caller-owned backend does not say whether it had already sent the request.
+    assert exc.value.submission_unknown
     assert exc.value.record.status == "failed"
     assert "private directory" not in str(exc.value)
