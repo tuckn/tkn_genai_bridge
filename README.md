@@ -58,6 +58,17 @@ Ollama と Azure OpenAI への生成要求には [LiteLLM Python SDK](https://do
 Codex・Claude Code・GitHub Copilot・Google Antigravity は CLI アダプターで呼び出します。
 LiteLLM Proxy や Docker の起動、各 CLI での LiteLLM の直接利用は不要です。
 
+## 使い分け（エージェントCLIの直接呼び出しとの違い）
+
+本パッケージは、**Python CLI アプリから「プロンプト＋JSON Schema → 検証済み JSON」を安定して得るための共通ライブラリ**です。AIエージェント同士の協業で使う `codex`・`claude`・`agy` などの CLI 直接呼び出しとは、次のように役割を分けます。
+
+| 用途 | 推奨する呼び出し方 | 理由 |
+| --- | --- | --- |
+| 自作 Python CLI（定期バッチ・要約・抽出・VLM解析など）から構造化出力を得る | `tkn-genai-bridge`（Python ライブラリ） | 接続先の切替（CLI 4種・Ollama・Azure OpenAI）、JSON Schema 検証、例外・タイムアウト統一、token・参考コストの記録、CLI固有の副作用対策（一時フォルダ管理・auto memory 抑止など）を 1 か所に集約できる |
+| AIエージェント（Antigravity・Claude Code・Codex など）から別エージェントへ自律作業を委譲する | `codex`・`claude`・`agy` CLI を直接実行 | `--worktree` での隔離、ファイルの読み書きやテスト実行、`resume` によるマルチターン継続、`codex review` などの専用サブコマンドはエージェント CLI 自体の機能を使うのが自然 |
+
+人が単発の作業や自律実行を頼む用途には各エージェント CLI の直接利用が向いており、`tkn-genai-bridge` の補助 CLI（`tkn-genai-bridge generate` など）は接続確認や設定検証に使う位置づけです。
+
 ## セットアップ
 
 Python 3.11 以上と [uv](https://docs.astral.sh/uv/) が必要です。
